@@ -116,7 +116,9 @@ async def websocket_ping(websocket: WebSocket):
             LLA = payload.get("LLA")
             payload_type = payload.get("type")
             
-            logger.info(
+            _is_last_package = bool(payload_type and payload_type.lower() == "last_package")
+            _payload_log = logger.debug if _is_last_package else logger.info
+            _payload_log(
                 f"[WEBSOCKET_PING] Payload received | "
                 f"Type: {payload_type} | "
                 f"Owner: {owner} | "
@@ -228,7 +230,8 @@ async def websocket_ping(websocket: WebSocket):
                     "message": "Validation skipped - missing required fields (owner, mac_address, or LLA)",
                     "error": None
                 }
-                logger.warning(
+                _skip_log = logger.debug if _is_last_package else logger.warning
+                _skip_log(
                     f"[WEBSOCKET_PING] Validation skipped | "
                     f"Missing fields - Owner: {owner}, MAC: {mac_address}, LLA: {LLA}"
                 )
@@ -236,7 +239,7 @@ async def websocket_ping(websocket: WebSocket):
             # Handle Last_Package type messages
             if payload_type and payload_type.lower() == "last_package":
                 if not LAST_PACKAGE_WS_ENABLED:
-                    logger.warning(
+                    logger.debug(
                         "[WEBSOCKET_LAST_PACKAGE] Frontend forwarding disabled; "
                         "processing and Firestore storage remain enabled"
                     )
@@ -311,7 +314,7 @@ async def websocket_ping(websocket: WebSocket):
                     
                     # Log the result
                     if batch_result.get('success'):
-                        logger.info(
+                        logger.debug(
                             f"[WEBSOCKET_LAST_PACKAGE] Batch operation completed | "
                             f"Updated: {len(batch_updated_llas)} sensors | "
                             f"Registered: {len(batch_registered_llas)} sensors | "
@@ -332,7 +335,7 @@ async def websocket_ping(websocket: WebSocket):
                             errors.append(error_msg)
                 
                 package_duration = time.time() - package_start
-                logger.info(
+                logger.debug(
                     f"[WEBSOCKET_LAST_PACKAGE] Package processed | "
                     f"Updated: {len(updated_llas)} sensors | "
                     f"Registered: {len(registered_llas)} sensors | "
@@ -366,7 +369,7 @@ async def websocket_ping(websocket: WebSocket):
                     }
                     await websocket.send_json(disabled_ack)
                     total_duration = time.time() - payload_start
-                    logger.info(
+                    logger.debug(
                         f"[WEBSOCKET_LAST_PACKAGE] Payload stored (sender-only ack) | "
                         f"Total duration: {total_duration:.3f}s"
                     )
@@ -377,10 +380,32 @@ async def websocket_ping(websocket: WebSocket):
                     broadcast_duration = time.time() - broadcast_start
                     
                     total_duration = time.time() - payload_start
-                    logger.info(
+                    logger.debug(
                         f"[WEBSOCKET_LAST_PACKAGE] Payload processed | "
                         f"Total duration: {total_duration:.3f}s | "
                         f"Broadcast: {broadcast_duration:.3f}s"
+                    )
+
+                # Single INFO summary; must never affect ack/request flow
+                try:
+                    sensor_count = len(valid_sensors_data) if isinstance(valid_sensors_data, dict) else 0
+                    updated_count = len(updated_llas) if updated_llas else 0
+                    registered_count = len(registered_llas) if registered_llas else 0
+                    failed_count = len(errors) if errors else 0
+                    summary_duration = time.time() - payload_start
+                    logger.info(
+                        f"[WEBSOCKET_LAST_PACKAGE] OK | "
+                        f"Owner: {package_owner} | "
+                        f"MAC: {package_mac_address} | "
+                        f"Sensors: {sensor_count} | "
+                        f"Updated: {updated_count} | "
+                        f"Registered: {registered_count} | "
+                        f"Failed: {failed_count} | "
+                        f"Duration: {summary_duration:.3f}s"
+                    )
+                except Exception as summary_exc:
+                    logger.debug(
+                        f"[WEBSOCKET_LAST_PACKAGE] Summary log failed | Error: {summary_exc}"
                     )
                 # --- END RESTORE block ---
                 continue
