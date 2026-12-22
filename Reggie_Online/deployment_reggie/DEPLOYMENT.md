@@ -48,6 +48,16 @@ Evidence directory: `deployment_reggie\gate4-20261121T141755Z`.
 
 ## Local review and release build
 
+### What goes to GitHub and what goes to the bucket
+
+| Destination | Files and purpose |
+|---|---|
+| GitHub feature branch and PR | Commit the source files for the change. Include `package.json` and `package-lock.json` when dependencies change. Review `git diff --cached --name-only` before committing. |
+| Local machine | `npm ci` recreates `node_modules/` from the lockfile. Keep this directory, local environment files and Playwright reports out of the commit and the upload. |
+| GCS website bucket | After the PR is merged and Nir approves publication, build the approved commit with the production settings. Pass `Reggie-main/dist` to the release helper. It uploads the **contents** to the bucket root, with `dist/index.html` becoming `gs://field4d-frontend-site-reggie/index.html`. Keep generated `dist/` out of Git. |
+
+`npm run build` creates local files. Publishing is a separate step. For example, Vite embeds the value of `VITE_FIELD4D_API_BASE` used by the frontend into the generated JavaScript. Anyone who loads the site can read that value. Keep the raw `.env` files on the build machine and private credentials in the server environment. If the production API URL changes, rebuild with the new value and publish the new output; changing a local environment file alone leaves the deployed site unchanged.
+
 ### Develop and test before opening the pull request
 
 Use Node.js 22.12+ in the 22.x line, npm and Google Chrome. Obtain the approved local browser settings from Nir for Firebase sign-in, `VITE_FIELD4D_API_BASE` and `VITE_FIELD4D_PERMISSIONS_BASE`. A fresh clone lacks the maintainer's local environment files. Keep local configuration out of Git.
