@@ -7,8 +7,11 @@ import os
 import sys
 import logging
 import time
+import math
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, List
+from zoneinfo import ZoneInfo
 from google.cloud.firestore import AsyncClient, SERVER_TIMESTAMP
 from google.cloud.exceptions import NotFound
 
@@ -25,6 +28,112 @@ logger = logging.getLogger(__name__)
 
 # Collection name for sensors
 SENSORS_COLLECTION = "sensors"
+DEVICES_COLLECTION = "devices"
+
+
+class DeviceOwnerMismatchError(ValueError):
+    """The requested owner does not own the stored device."""
+
+
+async def get_device(owner: str, mac_address: str, full: bool = False) -> Dict[str, Any]:
+    """Read one device by MAC, enforcing its stored owner without any writes."""
+    client = await get_client()
+    snapshot = await client.collection(DEVICES_COLLECTION).document(mac_address).get()
+    if not snapshot.exists:
+        raise NotFound(f"Device not found: {mac_address}")
+    document = snapshot.to_dict() or {}
+    if document.get("owner") != owner:
+        raise DeviceOwnerMismatchError("Device owner does not match requested owner")
+
+    health = document.get("health") or {}
+    last_seen = document.get("last_seen")
+    if isinstance(last_seen, datetime):
+        if last_seen.tzinfo is None or last_seen.utcoffset() is None:
+            raise ValueError("Device last_seen must be timezone-aware")
+        device_zone = ZoneInfo(health.get("time_zone") or "UTC")
+        last_seen = last_seen.astimezone(device_zone).strftime("%Y-%m-%dT%H:%M:%S")
+
+    result = {
+        "success": True,
+        "owner": document["owner"],
+        "mac_address": mac_address,
+        "last_seen": last_seen,
+    }
+    if full:
+        result = {**document, **result}
+    else:
+        result["health"] = {
+            key: health[key]
+            for key in ("disk_total_gb", "disk_free_gb", "disk_free_percent")
+            if key in health
+        }
+    return _serialize_firestore_sensor(result)
+
+
+def _device_stream_state(document: Dict[str, Any]) -> Dict[str, Any]:
+    """Derive lease state at read time; never persist active/countdown flags."""
+    open_until = (document.get("stream") or {}).get("open_until")
+    remaining = 0
+    if open_until is not None:
+        remaining = max(0, math.ceil((open_until - datetime.now(timezone.utc)).total_seconds()))
+    return {
+        "active": remaining > 0,
+        "open_until": open_until,
+        "remaining_seconds": remaining,
+    }
+
+
+async def device_heartbeat(
+    owner: str, mac_address: str, hostname: str, health: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Upsert device presence without ever writing or initializing stream fields."""
+    client = await get_client()
+    doc_ref = client.collection(DEVICES_COLLECTION).document(mac_address)
+    updates = {
+        "mac_address": mac_address,
+        "owner": owner,
+        "hostname": hostname,
+        "last_seen": SERVER_TIMESTAMP,
+    }
+    if health:
+        updates["health"] = health
+    # No read/modify/write of stream: concurrent lease writes remain untouched.
+    await doc_ref.set(updates, merge=True)
+    snapshot = await doc_ref.get()
+    return {
+        "success": True,
+        "owner": owner,
+        "mac_address": mac_address,
+        "stream": _device_stream_state(snapshot.to_dict() or {}),
+    }
+
+
+async def set_device_stream(
+    owner: str, mac_address: str, duration_seconds: int
+) -> Dict[str, Any]:
+    """Replace a lease using backend UTC time; zero expires it immediately.
+
+    Upserts allow control before the first heartbeat. Concurrent stream commands
+    use last-write-wins semantics. Identity/presence/health fields are preserved.
+    """
+    client = await get_client()
+    doc_ref = client.collection(DEVICES_COLLECTION).document(mac_address)
+    open_until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
+    await doc_ref.set(
+        {
+            "owner": owner,
+            "mac_address": mac_address,
+            "stream": {"open_until": open_until},
+        },
+        merge=True,
+    )
+    snapshot = await doc_ref.get()
+    return {
+        "success": True,
+        "owner": owner,
+        "mac_address": mac_address,
+        "stream": _device_stream_state(snapshot.to_dict() or {}),
+    }
 
 
 def _normalize_label_for_read(raw: Any) -> List[str]:
@@ -201,6 +310,16 @@ def _map_firestore_to_api_format(doc_data: Dict[str, Any], lla: str) -> Dict[str
             mapped["Updated_At"] = str(updated_at)
     
     return mapped
+
+
+def _serialize_firestore_sensor(doc_data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Return a canonical, non-mutating copy of a Firestore sensor document.
+
+    Unlike the legacy API mapper, this preserves stored field names, nested
+    objects, explicit nulls, zero values, and missing fields.
+    """
+    return dict(doc_data)
 
 
 async def validate_sensor_lla(hostname: str, mac_address: str, lla: str) -> Dict[str, Any]:
@@ -435,6 +554,82 @@ async def get_sensor_metadata(
         raise
 
 
+async def get_sensor_metadata_canonical(
+    hostname: str,
+    mac_address: str,
+    lla: str
+) -> Dict[str, Any]:
+    """
+    Get one sensor using its canonical Firestore document structure.
+
+    This intentionally mirrors get_sensor_metadata validation and response
+    wrapping while bypassing the legacy PascalCase/flattening mapper.
+    """
+    operation_start = time.time()
+    logger.info(
+        f"[GET_SENSOR_METADATA_CANONICAL] Starting query | "
+        f"Hostname: {hostname} | "
+        f"MAC: {mac_address} | "
+        f"LLA: {lla}"
+    )
+
+    try:
+        db = await get_client()
+        doc_ref = db.collection(SENSORS_COLLECTION).document(lla)
+        doc = await doc_ref.get()
+
+        if not doc.exists:
+            raise NotFound(f"Document not found: sensors/{lla}")
+
+        doc_data = doc.to_dict()
+        doc_owner = doc_data.get("owner", "")
+        doc_mac = doc_data.get("mac", "")
+
+        if doc_owner != hostname:
+            raise ValueError(f"Owner mismatch: expected '{hostname}', found '{doc_owner}'")
+
+        if doc_mac != mac_address:
+            raise ValueError(f"MAC address mismatch: expected '{mac_address}', found '{doc_mac}'")
+
+        canonical_data = _serialize_firestore_sensor(doc_data)
+
+        total_duration = time.time() - operation_start
+        logger.info(
+            f"[GET_SENSOR_METADATA_CANONICAL] Query completed | "
+            f"Count: 1 | "
+            f"Total duration: {total_duration:.3f}s"
+        )
+
+        project_id = os.getenv("GCP_PROJECT_ID", "unknown")
+        return {
+            "success": True,
+            "project": project_id,
+            "dataset": hostname,
+            "table": f"{mac_address}_metadata",
+            "full_table": f"{project_id}.{hostname}.{mac_address}_metadata",
+            "count": 1,
+            "data": [canonical_data]
+        }
+
+    except NotFound:
+        total_duration = time.time() - operation_start
+        logger.warning(
+            f"[GET_SENSOR_METADATA_CANONICAL] Document not found | "
+            f"LLA: {lla} | "
+            f"Duration: {total_duration:.3f}s"
+        )
+        raise
+    except Exception as e:
+        total_duration = time.time() - operation_start
+        logger.error(
+            f"[GET_SENSOR_METADATA_CANONICAL] Error | "
+            f"Error: {str(e)} | "
+            f"Duration: {total_duration:.3f}s",
+            exc_info=True
+        )
+        raise
+
+
 async def get_sensor_metadata_by_lla(lla: str) -> Dict[str, Any]:
     """
     Get sensor metadata from Firestore for a specific LLA without owner/MAC validation.
@@ -601,6 +796,70 @@ async def get_all_sensors_metadata(
         raise
 
 
+async def get_all_sensors_metadata_canonical(
+    owner: str,
+    mac_address: str,
+    exp_name: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Get sensors using their canonical Firestore document structure.
+
+    Query parameters, filtering, and the outer response wrapper mirror
+    get_all_sensors_metadata; only per-document serialization differs.
+    """
+    operation_start = time.time()
+    logger.info(
+        f"[GET_ALL_SENSORS_METADATA_CANONICAL] Starting query | "
+        f"Owner: {owner} | "
+        f"MAC: {mac_address} | "
+        f"Exp_Name: {exp_name or 'None'}"
+    )
+
+    try:
+        db = await get_client()
+        query = db.collection(SENSORS_COLLECTION).where("owner", "==", owner).where("mac", "==", mac_address)
+
+        if exp_name is not None:
+            query = query.where("exp_name", "==", exp_name)
+
+        query_start = time.time()
+        docs = query.stream()
+        query_duration = time.time() - query_start
+
+        canonical_data_list = []
+        async for doc in docs:
+            canonical_data_list.append(_serialize_firestore_sensor(doc.to_dict()))
+
+        total_duration = time.time() - operation_start
+        logger.info(
+            f"[GET_ALL_SENSORS_METADATA_CANONICAL] Query completed | "
+            f"Count: {len(canonical_data_list)} | "
+            f"Query duration: {query_duration:.3f}s | "
+            f"Total duration: {total_duration:.3f}s"
+        )
+
+        project_id = os.getenv("GCP_PROJECT_ID", "unknown")
+        return {
+            "success": True,
+            "project": project_id,
+            "dataset": owner,
+            "table": f"{mac_address}_metadata",
+            "full_table": f"{project_id}.{owner}.{mac_address}_metadata",
+            "count": len(canonical_data_list),
+            "data": canonical_data_list
+        }
+
+    except Exception as e:
+        total_duration = time.time() - operation_start
+        logger.error(
+            f"[GET_ALL_SENSORS_METADATA_CANONICAL] Error | "
+            f"Error: {str(e)} | "
+            f"Duration: {total_duration:.3f}s",
+            exc_info=True
+        )
+        raise
+
+
 async def get_last_package_metadata(
     owner: str,
     mac_address: str,
@@ -611,6 +870,19 @@ async def get_last_package_metadata(
     (via _map_firestore_to_api_format). Intended for GET /GCP-FS/last-package.
     """
     return await get_all_sensors_metadata(owner, mac_address, exp_name)
+
+
+async def get_last_package_metadata_canonical(
+    owner: str,
+    mac_address: str,
+    exp_name: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Same query and canonical response shape as get_all_sensors_metadata_canonical,
+    with last_package preserved as stored (nested, untransformed). Intended for
+    GET /GCP-FS/v2/last-package.
+    """
+    return await get_all_sensors_metadata_canonical(owner, mac_address, exp_name)
 
 
 def _normalize_exp_started_at(value: Any) -> Optional[str]:
@@ -761,6 +1033,23 @@ async def get_experiment_names(
             exc_info=True
         )
         raise
+
+
+async def get_experiment_names_canonical(
+    owner: str,
+    mac_address: str
+) -> Dict[str, Any]:
+    """
+    Same aggregation and response contract as get_experiment_names(). The response
+    already uses lowercase field names and is not derived from
+    _map_firestore_to_api_format(), so no transformation is needed for V2.
+
+    Kept as a separate entry point (rather than calling get_experiment_names()
+    directly from the V2 route) so future legacy-only changes to
+    get_experiment_names() cannot silently affect V2 without an explicit review
+    of this function. Intended for GET /GCP-FS/v2/metadata/experiments.
+    """
+    return await get_experiment_names(owner, mac_address)
 
 
 async def register_sensor(
@@ -1088,6 +1377,69 @@ async def delete_sensor(
         }
 
 
+async def _owner_mac_has_registered_sensors(
+    db: AsyncClient,
+    owner: str,
+    mac_address: str
+) -> bool:
+    """Return whether Firestore contains a sensor for one owner/MAC pair."""
+    query = (
+        db.collection(SENSORS_COLLECTION)
+        .where("owner", "==", owner)
+        .where("mac", "==", mac_address)
+    )
+    async for _ in query.stream():
+        return True
+    return False
+
+
+def _ordered_unique(values: List[Any]) -> List[Any]:
+    """Remove duplicates while preserving submitted order."""
+    result = []
+    for value in values:
+        if value not in result:
+            result.append(value)
+    return result
+
+
+def _build_lla_mismatch_result(
+    owner: str,
+    mac_address: str,
+    updated_llas: List[Any],
+    failed_llas: List[Any],
+    total_operations: Optional[int] = None
+) -> Dict[str, Any]:
+    """Build the compact public response for missing-LLA mismatch failures."""
+    ordered_updated = _ordered_unique(updated_llas)
+    ordered_failed = _ordered_unique(failed_llas)
+    display_values = [str(lla) for lla in ordered_failed]
+
+    if len(display_values) == 1:
+        message = f"LLA value {display_values[0]} is not registered for this device"
+    elif len(display_values) == 2:
+        message = (
+            f"LLA values {display_values[0]} and {display_values[1]} "
+            f"are not registered for this device"
+        )
+    else:
+        joined_values = f"{', '.join(display_values[:-1])}, and {display_values[-1]}"
+        message = f"LLA values {joined_values} are not registered for this device"
+
+    result = {
+        "success": False,
+        "status": "partial_success" if ordered_updated else "error",
+        "error": "LLA_MISMATCH",
+        "owner": owner,
+        "mac_address": mac_address,
+        "updated_llas": ordered_updated,
+        "failed_llas": ordered_failed,
+        "message": message
+    }
+    if total_operations is not None:
+        result["total_operations"] = total_operations
+    return result
+
+
 async def update_sensor_metadata(
     hostname: str,
     mac_address: str,
@@ -1117,6 +1469,8 @@ async def update_sensor_metadata(
             - success (bool): True if operation succeeded
             - status (str): "updated" or "error"
             - message (str): Human-readable message
+            - error/owner/mac_address/updated_llas/failed_llas: Included when a
+              missing LLA is classified as LLA_MISMATCH for a known owner/MAC
     """
     operation_start = time.time()
     logger.info(
@@ -1138,7 +1492,27 @@ async def update_sensor_metadata(
         doc = await doc_ref.get()
         
         if not doc.exists:
-            # Document does not exist - return error
+            if hostname and mac_address and await _owner_mac_has_registered_sensors(
+                db,
+                hostname,
+                mac_address
+            ):
+                total_duration = time.time() - operation_start
+                logger.warning(
+                    f"[UPDATE_SENSOR_METADATA] LLA mismatch | "
+                    f"Owner: {hostname} | "
+                    f"MAC: {mac_address} | "
+                    f"LLA: {lla} | "
+                    f"Duration: {total_duration:.3f}s"
+                )
+                return _build_lla_mismatch_result(
+                    owner=hostname,
+                    mac_address=mac_address,
+                    updated_llas=[],
+                    failed_llas=[lla]
+                )
+
+            # Document does not exist and owner/MAC do not resolve to a known group.
             total_duration = time.time() - operation_start
             logger.warning(
                 f"[UPDATE_SENSOR_METADATA] Document not found | "
@@ -1296,7 +1670,8 @@ async def batch_update_sensor_metadata(
             - status (str): "updated" or "error"
             - message (str): Human-readable message
             - updated_llas (list): List of successfully updated LLAs
-            - failed_llas (dict): Dictionary of failed LLAs with error messages
+            - failed_llas (dict or list): Generic failure details, or the
+              submitted missing LLAs for a structured LLA_MISMATCH result
             - total_operations (int): Total number of operations attempted
     """
     operation_start = time.time()
@@ -1307,6 +1682,8 @@ async def batch_update_sensor_metadata(
     
     updated_llas = []
     failed_llas = {}
+    missing_lla_candidates = []
+    request_groups = []
     total_operations = 0
     
     try:
@@ -1323,9 +1700,14 @@ async def batch_update_sensor_metadata(
                 failed_llas[lla or "unknown"] = "Missing LLA field"
                 continue
             
-            hostname = sensor_update.get("hostname")
+            hostname = sensor_update.get("owner") or sensor_update.get("hostname") or ""
             mac_address = sensor_update.get("mac_address")
             updates = sensor_update.get("updates", {})
+
+            if hostname and mac_address:
+                owner_mac_pair = (hostname, mac_address)
+                if owner_mac_pair not in request_groups:
+                    request_groups.append(owner_mac_pair)
             
             if not updates:
                 failed_llas[lla] = "Empty updates dictionary"
@@ -1340,6 +1722,7 @@ async def batch_update_sensor_metadata(
                 
                 if not doc.exists:
                     failed_llas[lla] = "Sensor not found"
+                    missing_lla_candidates.append((lla, hostname, mac_address))
                     continue
                 
                 # Validate owner and mac only when experiment is active (active_exp True)
@@ -1416,7 +1799,7 @@ async def batch_update_sensor_metadata(
                     f"[BATCH_UPDATE_SENSOR_METADATA] Failed to process sensor {lla} | "
                     f"Error: {str(e)}"
                 )
-        
+
         # Commit batch if there are operations
         if total_operations > 0:
             await batch_writer.commit()
@@ -1436,6 +1819,48 @@ async def batch_update_sensor_metadata(
                 f"[BATCH_UPDATE_SENSOR_METADATA] No valid operations to commit | "
                 f"All sensors failed validation"
             )
+
+        # Missing-LLA classification is optional diagnostic enrichment. Run it
+        # only after valid operations have committed, and only when every
+        # missing row independently supplied the same complete owner/MAC pair.
+        lla_mismatch_llas = []
+        mismatch_owner = ""
+        mismatch_mac_address = ""
+        if missing_lla_candidates and len(request_groups) == 1:
+            mismatch_owner, mismatch_mac_address = request_groups[0]
+            group_missing_llas = [
+                candidate_lla
+                for candidate_lla, candidate_owner, candidate_mac in missing_lla_candidates
+                if candidate_owner
+                and candidate_mac
+                and (candidate_owner, candidate_mac)
+                == (mismatch_owner, mismatch_mac_address)
+            ]
+
+            if len(group_missing_llas) == len(missing_lla_candidates):
+                try:
+                    if await _owner_mac_has_registered_sensors(
+                        db,
+                        mismatch_owner,
+                        mismatch_mac_address
+                    ):
+                        lla_mismatch_llas = _ordered_unique(group_missing_llas)
+                        logger.warning(
+                            f"[BATCH_UPDATE_SENSOR_METADATA] LLA mismatch detected | "
+                            f"Owner: {mismatch_owner} | "
+                            f"MAC: {mismatch_mac_address} | "
+                            f"Failed: {len(lla_mismatch_llas)}"
+                        )
+                except Exception as classification_error:
+                    logger.error(
+                        f"[BATCH_UPDATE_SENSOR_METADATA] LLA mismatch classification failed; "
+                        f"preserving generic missing-sensor failures | "
+                        f"Owner: {mismatch_owner} | "
+                        f"MAC: {mismatch_mac_address} | "
+                        f"Committed: {len(updated_llas)} | "
+                        f"Error: {str(classification_error)}",
+                        exc_info=True
+                    )
         
         total_duration = time.time() - operation_start
         success = len(failed_llas) == 0 and len(updated_llas) > 0
@@ -1446,6 +1871,17 @@ async def batch_update_sensor_metadata(
             f"Failed: {len(failed_llas)} | "
             f"Duration: {total_duration:.3f}s"
         )
+
+        if lla_mismatch_llas and all(
+            failed_lla in lla_mismatch_llas for failed_lla in failed_llas
+        ):
+            return _build_lla_mismatch_result(
+                owner=mismatch_owner,
+                mac_address=mismatch_mac_address,
+                updated_llas=updated_llas,
+                failed_llas=lla_mismatch_llas,
+                total_operations=total_operations
+            )
         
         return {
             "success": success,
@@ -1513,7 +1949,7 @@ async def update_sensor_last_package(
             - total_operations (int): Total number of operations attempted
     """
     operation_start = time.time()
-    logger.info(
+    logger.debug(
         f"[UPDATE_SENSOR_LAST_PACKAGE] Starting operation | "
         f"Sensors: {len(sensors_data)} | "
         f"Auto-register: {hostname is not None and mac_address is not None}"
@@ -1644,7 +2080,7 @@ async def update_sensor_last_package(
             await batch_writer.commit()
             # Combine updated and registered LLAs for total count
             all_processed_llas = updated_llas + registered_llas
-            logger.info(
+            logger.debug(
                 f"[UPDATE_SENSOR_LAST_PACKAGE] Batch committed | "
                 f"Updated: {len(updated_llas)} | "
                 f"Registered: {len(registered_llas)} | "
@@ -1672,7 +2108,7 @@ async def update_sensor_last_package(
         
         message = ", ".join(message_parts) if message_parts else "No operations performed"
         
-        logger.info(
+        logger.debug(
             f"[UPDATE_SENSOR_LAST_PACKAGE] Operation completed | "
             f"Updated: {len(updated_llas)} | "
             f"Registered: {len(registered_llas)} | "

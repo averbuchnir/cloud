@@ -28,8 +28,12 @@ openapi_tags = [
         "description": "Resolve user access permissions.",
     },
     {
+        "name": "metadata-v2",
+        "description": "Firestore-format metadata for Reggie and new clients.",
+    },
+    {
         "name": "metadata",
-        "description": "Read-only metadata query endpoints.",
+        "description": "Legacy metadata for Raspberry Pi and supporting read endpoints.",
     },
     {
         "name": "phone-app",

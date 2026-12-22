@@ -104,7 +104,7 @@ class FirestoreBatchWriter:
             logger.debug("[FIRESTORE_BATCH] No operations to commit")
             return 0
         
-        logger.info(
+        logger.debug(
             f"[FIRESTORE_BATCH] Committing {len(self.batches)} batch(es) | "
             f"Total operations: {self.operation_count}"
         )
@@ -114,7 +114,7 @@ class FirestoreBatchWriter:
             await batch.commit()
             logger.debug(f"[FIRESTORE_BATCH] Batch {i+1}/{len(self.batches)} committed")
         
-        logger.info(f"[FIRESTORE_BATCH] All batches committed successfully")
+        logger.debug(f"[FIRESTORE_BATCH] All batches committed successfully")
         return self.operation_count
     
     def reset(self):

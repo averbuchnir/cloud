@@ -2,14 +2,19 @@
 Firestore GET endpoints for querying sensor metadata.
 Provides API responses for Firestore metadata queries.
 """
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
-from typing import Optional, List
+from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi.responses import JSONResponse
+from fastapi.encoders import jsonable_encoder
+from google.api_core.datetime_helpers import DatetimeWithNanoseconds
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
+from typing import Annotated, Any, Optional, List, Literal
+from datetime import datetime
 from google.cloud.exceptions import NotFound
 import logging
 import time
 
-from .firestore_repository import get_sensor_metadata, get_sensor_metadata_by_lla, get_all_sensors_metadata, get_last_package_metadata, get_experiment_names, register_sensor, update_sensor_last_seen, delete_sensor, update_sensor_metadata, batch_update_sensor_metadata
+from .firestore_repository import get_sensor_metadata, get_sensor_metadata_canonical, get_sensor_metadata_by_lla, get_all_sensors_metadata, get_all_sensors_metadata_canonical, get_last_package_metadata, get_last_package_metadata_canonical, get_experiment_names, get_experiment_names_canonical, register_sensor, update_sensor_last_seen, delete_sensor, update_sensor_metadata, batch_update_sensor_metadata
+from .firestore_repository import device_heartbeat, set_device_stream, get_device, DeviceOwnerMismatchError
 from .permissions_service import (
     PermissionsNotFoundError,
     PermissionsResponseFormatError,
@@ -21,6 +26,217 @@ from .permissions_service import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+DeviceIdentityText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)
+]
+DeviceMacAddress = Annotated[
+    str, StringConstraints(
+        min_length=12, max_length=12, pattern=r"^[0-9a-fA-F]{12}$", to_lower=True
+    )
+]
+
+
+class DeviceControlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    owner: DeviceIdentityText = Field(examples=["dynamic_stream_test_owner"])
+    mac_address: DeviceMacAddress = Field(examples=["deadbeef0001"])
+
+
+class DeviceHeartbeatRequest(DeviceControlRequest):
+    hostname: DeviceIdentityText = Field(examples=["f4d_dynamic_stream_test_pi"])
+    health: Optional[dict[str, Any]] = Field(
+        default=None, description="Optional health fields, merged under health only."
+    )
+
+
+class DeviceStreamRequest(DeviceControlRequest):
+    duration_seconds: StrictInt = Field(
+        ge=0, le=86400,
+        description="Lease length in seconds, up to 24 hours. Zero closes the lease.",
+        examples=[900],
+    )
+
+
+class DeviceStreamState(BaseModel):
+    active: bool
+    open_until: Optional[datetime]
+    remaining_seconds: int = Field(ge=0)
+
+
+class DeviceControlResponse(BaseModel):
+    success: bool
+    owner: str
+    mac_address: str
+    stream: DeviceStreamState
+
+
+@router.get("/GCP-FS/device", tags=["devices"])
+async def device_read_endpoint(
+    owner: DeviceIdentityText,
+    mac_address: DeviceMacAddress,
+    full: Literal["true", "false"] = Query(
+        "false", description="Only full=true returns the complete stored device document."
+    ),
+):
+    """Read device presence; last_seen uses health.time_zone with DST rules.
+
+    last_seen is YYYY-MM-DDTHH:MM:SS in the device timezone (UTC if absent),
+    with fractional seconds and timezone suffix omitted, without rounding.
+    """
+    try:
+        result = await get_device(owner, mac_address, full=full == "true")
+        # Preserve precision for any other stored timestamps in full mode.
+        return jsonable_encoder(result, custom_encoder={
+            DatetimeWithNanoseconds: lambda value: value.rfc3339(),
+        })
+    except NotFound:
+        raise HTTPException(status_code=404, detail=f"Device not found: {mac_address}")
+    except DeviceOwnerMismatchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("[DEVICE_READ] Firestore read failed")
+        raise HTTPException(status_code=500, detail="Device read failed")
+
+
+@router.post("/FS/device/heartbeat", response_model=DeviceControlResponse, tags=["devices"])
+async def device_heartbeat_endpoint(request: DeviceHeartbeatRequest):
+    """Upsert device presence and return the current lease without changing it."""
+    try:
+        return await device_heartbeat(
+            request.owner, request.mac_address, request.hostname, request.health
+        )
+    except Exception:
+        logger.exception("[DEVICE_HEARTBEAT] Firestore operation failed")
+        raise HTTPException(status_code=500, detail="Device heartbeat failed")
+
+
+@router.post("/FS/device/stream", response_model=DeviceControlResponse, tags=["devices"])
+async def device_stream_endpoint(request: DeviceStreamRequest):
+    """Open/replace or close a device lease using server-generated UTC expiry."""
+    try:
+        return await set_device_stream(
+            request.owner, request.mac_address, request.duration_seconds
+        )
+    except Exception:
+        logger.exception("[DEVICE_STREAM] Firestore operation failed")
+        raise HTTPException(status_code=500, detail="Device stream update failed")
+
+
+LEGACY_SENSOR_RESPONSE_EXAMPLE = {
+    "success": True,
+    "project": "project-id",
+    "dataset": "owner-1",
+    "table": "mac-1_metadata",
+    "full_table": "project-id.owner-1.mac-1_metadata",
+    "count": 1,
+    "data": [
+        {
+            "LLA": "sensor-1",
+            "Owner": "owner-1",
+            "Mac_Address": "mac-1",
+            "Coordinates_X": 0,
+            "Coordinates_Y": 0,
+            "Coordinates_Z": 0,
+            "Last_Package": {},
+        }
+    ],
+}
+
+FIRESTORE_SENSOR_RESPONSE_EXAMPLE = {
+    "success": True,
+    "project": "project-id",
+    "dataset": "owner-1",
+    "table": "mac-1_metadata",
+    "full_table": "project-id.owner-1.mac-1_metadata",
+    "count": 1,
+    "data": [
+        {
+            "lla": "sensor-1",
+            "owner": "owner-1",
+            "mac": "mac-1",
+            "coordinates": {
+                "x": None,
+                "y": 0,
+                "z": 1.5,
+            },
+            "alerts": {
+                "alerted": False,
+                "battery_percentage": None,
+                "email_sent": False,
+            },
+            "last_package": {},
+        }
+    ],
+}
+
+LAST_PACKAGE_RESPONSE_EXAMPLE = {
+    "success": True,
+    "project": "project-id",
+    "dataset": "owner-1",
+    "table": "mac-1_metadata",
+    "full_table": "project-id.owner-1.mac-1_metadata",
+    "count": 1,
+    "data": [
+        {
+            "LLA": "sensor-1",
+            "Owner": "owner-1",
+            "Mac_Address": "mac-1",
+            "Last_Package": {
+                "package_number": 1,
+            },
+        }
+    ],
+}
+
+LAST_PACKAGE_V2_RESPONSE_EXAMPLE = {
+    "success": True,
+    "project": "project-id",
+    "dataset": "owner-1",
+    "table": "mac-1_metadata",
+    "full_table": "project-id.owner-1.mac-1_metadata",
+    "count": 1,
+    "data": [
+        {
+            "lla": "sensor-1",
+            "owner": "owner-1",
+            "mac": "mac-1",
+            "coordinates": {
+                "x": None,
+                "y": 0,
+                "z": 1.5,
+            },
+            "alerts": {
+                "alerted": False,
+                "battery_percentage": None,
+                "email_sent": False,
+            },
+            "last_package": {
+                "package_number": 1,
+            },
+        }
+    ],
+}
+
+EXPERIMENT_SUMMARIES_RESPONSE_EXAMPLE = {
+    "success": True,
+    "project": "project-id",
+    "dataset": "owner-1",
+    "table": "mac-1_metadata",
+    "count": 1,
+    "experiments": [
+        {
+            "exp_name": "experiment-1",
+            "exp_status": None,
+            "exp_started_at": None,
+            "total_sensors": 1,
+            "active_count": 1,
+            "replaced_count": 0,
+        }
+    ],
+}
 
 
 class SensorRegisterRequest(BaseModel):
@@ -39,12 +255,16 @@ class SensorUpdateRequest(BaseModel):
 
 class SensorMetadataUpdateRequest(BaseModel):
     """Request model for sensor metadata update endpoint.
-    
+
     Supports both single and batch formats:
     - Single: {"owner": "...", "mac_address": "...", "lla": "...", "updates": {...}}
     - Batch: {"sensors": [{"lla": "...", "owner": "...", "mac_address": "...", "updates": {...}}, ...]}
-    
-    Note: For backward compatibility, 'hostname' is also accepted but will be mapped to 'owner'.
+
+    New clients, including Reggie, should use 'owner'. The legacy 'hostname'
+    key remains accepted as a backward-compatible alias. If both are supplied,
+    'owner' takes precedence. Fields inside 'updates' use lowercase/canonical
+    Firestore metadata names. When 'coordinates' are supplied, clients should
+    provide x, y, and z. There is no V2 metadata write endpoint.
     """
     owner: Optional[str] = None
     hostname: Optional[str] = None  # Deprecated: use 'owner' instead
@@ -79,7 +299,6 @@ class PermissionsResolveResponse(BaseModel):
     owners: List[OwnerMacGroup]
 
 
-@router.get("/GCP-FS/metadata/active", tags=["metadata"])
 async def query_active_metadata(
     mac_address: str,
     lla: str,
@@ -181,6 +400,80 @@ async def query_active_metadata(
         total_duration = time.time() - operation_start
         logger.error(
             f"[QUERY_ACTIVE_METADATA] Unexpected error | "
+            f"Type: {error_type} | "
+            f"Error: {error_repr} | "
+            f"Duration: {total_duration:.3f}s",
+            exc_info=True
+        )
+        raise HTTPException(status_code=500, detail=error_msg)
+
+
+async def query_active_metadata_v2(
+    owner: str,
+    mac_address: str,
+    lla: str
+):
+    """
+    Query one sensor while preserving its canonical Firestore structure.
+
+    Status handling and the outer response wrapper match the legacy active
+    metadata endpoint. Unlike the legacy endpoint, V2 requires `owner`
+    explicitly and does not accept the legacy `hostname` alias; FastAPI
+    returns a 422 automatically if `owner` is omitted.
+    """
+    logger.info(f"[ENDPOINT] GET /GCP-FS/v2/metadata/active | Owner: {owner} | MAC: {mac_address} | LLA: {lla}")
+    operation_start = time.time()
+    logger.info(
+        f"[QUERY_ACTIVE_METADATA_V2] Starting query | "
+        f"Owner: {owner} | "
+        f"MAC: {mac_address} | "
+        f"LLA: {lla}"
+    )
+
+    try:
+        result = await get_sensor_metadata_canonical(owner, mac_address, lla)
+
+        total_duration = time.time() - operation_start
+        logger.info(
+            f"[QUERY_ACTIVE_METADATA_V2] Query completed | "
+            f"Count: {result['count']} | "
+            f"Total duration: {total_duration:.3f}s"
+        )
+
+        return result
+
+    except NotFound:
+        error_msg = f"Metadata not found for LLA: {lla}"
+        total_duration = time.time() - operation_start
+        logger.warning(
+            f"[QUERY_ACTIVE_METADATA_V2] Document not found | "
+            f"LLA: {lla} | "
+            f"Duration: {total_duration:.3f}s"
+        )
+        raise HTTPException(status_code=404, detail=error_msg)
+
+    except ValueError as e:
+        error_msg = str(e)
+        total_duration = time.time() - operation_start
+        logger.warning(
+            f"[QUERY_ACTIVE_METADATA_V2] Validation failed | "
+            f"Error: {error_msg} | "
+            f"Duration: {total_duration:.3f}s"
+        )
+        raise HTTPException(status_code=400, detail=error_msg)
+
+    except Exception as e:
+        error_type = type(e).__name__
+        error_repr = repr(e)
+        error_str = str(e) if str(e) else "No error message available"
+
+        error_msg = (
+            f"Error querying metadata: {error_str} "
+            f"(Type: {error_type})"
+        )
+        total_duration = time.time() - operation_start
+        logger.error(
+            f"[QUERY_ACTIVE_METADATA_V2] Unexpected error | "
             f"Type: {error_type} | "
             f"Error: {error_repr} | "
             f"Duration: {total_duration:.3f}s",
@@ -411,19 +704,82 @@ async def update_sensor_endpoint(request: SensorUpdateRequest):
 
 
 @router.post("/FS/sensor/update-metadata", tags=["sensors"])
-async def update_sensor_metadata_endpoint(request: SensorMetadataUpdateRequest):
+async def update_sensor_metadata_endpoint(
+    request: SensorMetadataUpdateRequest = Body(
+        ...,
+        description=(
+            "Single or Batch metadata update. New clients, including Reggie, "
+            "should use 'owner'. The legacy 'hostname' key remains accepted as "
+            "a backward-compatible alias, and 'owner' takes precedence when "
+            "both are supplied. There is no V2 metadata write endpoint."
+        ),
+        openapi_examples={
+            "single_owner": {
+                "summary": "Single metadata update using owner",
+                "description": (
+                    "Preferred format for new clients. Fields inside 'updates' "
+                    "use lowercase/canonical Firestore metadata names. When "
+                    "coordinates are supplied, provide x, y, and z."
+                ),
+                "value": {
+                    "owner": "owner-1",
+                    "mac_address": "mac-1",
+                    "lla": "sensor-1",
+                    "updates": {
+                        "location": "Plot A",
+                        "coordinates": {
+                            "x": 1.0,
+                            "y": 2.0,
+                            "z": 3.0,
+                        },
+                    },
+                },
+            },
+            "batch_owner": {
+                "summary": "Batch metadata update using owner",
+                "description": (
+                    "Preferred Batch format for new clients. Each sensor item "
+                    "may use 'owner' or the backward-compatible 'hostname' "
+                    "alias; 'owner' wins when both are supplied."
+                ),
+                "value": {
+                    "sensors": [
+                        {
+                            "owner": "owner-1",
+                            "mac_address": "mac-1",
+                            "lla": "sensor-1",
+                            "updates": {
+                                "location": "Plot A",
+                            },
+                        }
+                    ]
+                },
+            },
+        },
+    ),
+):
     """
     Update sensor metadata in Firestore with flexible field updates.
-    
+
+    This is the shared metadata write endpoint; there is no V2 write endpoint.
     This endpoint supports both single and batch updates:
-    - Single sensor: Provide hostname, mac_address, lla, and updates
-    - Batch (multiple sensors): Provide sensors array with multiple update objects
-    
+    - Single: provide owner, mac_address, lla, and updates.
+    - Batch: provide a sensors array; each item contains owner, mac_address,
+      lla, and updates.
+
+    New clients, including Reggie, should use owner. The legacy hostname key
+    remains accepted as a backward-compatible alias in both modes. If both
+    owner and hostname are supplied, owner takes precedence.
+
+    Fields inside updates use lowercase/canonical Firestore metadata names.
+    When coordinates are supplied, clients should provide x, y, and z.
+    Coordinate, unknown-field, and all other write semantics are unchanged.
+
     Args:
         request: SensorMetadataUpdateRequest with either:
-            - Single format: hostname, mac_address, lla, updates
+            - Single format: owner, mac_address, lla, updates
             - Batch format: sensors array
-    
+
     Returns:
         dict: Operation result:
             - success (bool): True if operation succeeded
@@ -431,39 +787,8 @@ async def update_sensor_metadata_endpoint(request: SensorMetadataUpdateRequest):
             - message (str): Human-readable message
             - updated_fields (list): List of fields that were updated (single mode)
             - updated_llas (list): List of successfully updated LLAs (batch mode)
-            - failed_llas (dict): Dictionary of failed LLAs with error messages (batch mode)
-    
-    Examples:
-        # Single sensor update
-        POST /FS/sensor/update-metadata
-        {
-            "hostname": "f4d_test",
-            "mac_address": "aaaaaaaaaaaa",
-            "lla": "fd002124b00ccf7399b",
-            "updates": {
-                "exp_name": "New Experiment Name",
-                "label": "New Label"
-            }
-        }
-        
-        # Batch update (multiple sensors)
-        POST /FS/sensor/update-metadata
-        {
-            "sensors": [
-                {
-                    "lla": "fd002124b00ccf7399b",
-                    "hostname": "f4d_test",
-                    "mac_address": "aaaaaaaaaaaa",
-                    "updates": {"label": "Label1"}
-                },
-                {
-                    "lla": "fd002124b00ccf7399a",
-                    "hostname": "f4d_test",
-                    "mac_address": "aaaaaaaaaaaa",
-                    "updates": {"label": "Label2"}
-                }
-            ]
-        }
+            - failed_llas (dict or list): Generic failure details, or missing
+              submitted LLAs in a structured LLA_MISMATCH response
     """
     operation_start = time.time()
     
@@ -491,6 +816,8 @@ async def update_sensor_metadata_endpoint(request: SensorMetadataUpdateRequest):
             
             # Return appropriate HTTP status based on result
             if not result.get("success", False):
+                if result.get("error") == "LLA_MISMATCH":
+                    return JSONResponse(status_code=400, content=result)
                 raise HTTPException(status_code=400, detail=result.get("message", "Batch update failed"))
             
             return result
@@ -533,6 +860,8 @@ async def update_sensor_metadata_endpoint(request: SensorMetadataUpdateRequest):
         
         # Return appropriate HTTP status based on result
         if not result.get("success", False):
+            if result.get("error") == "LLA_MISMATCH":
+                return JSONResponse(status_code=400, content=result)
             raise HTTPException(status_code=400, detail=result.get("message", "Update failed"))
         
         return result
@@ -625,7 +954,31 @@ async def delete_sensor_endpoint(request: SensorUpdateRequest):
         raise HTTPException(status_code=500, detail=error_msg)
 
 
-@router.get("/GCP-FS/metadata/sensors", tags=["metadata"])
+@router.get(
+    "/GCP-FS/metadata/sensors",
+    tags=["metadata"],
+    summary="Get Sensor Metadata — Legacy Format",
+    description=(
+        "Returns sensor metadata in the existing legacy PascalCase and flattened contract. "
+        "Retained for Raspberry Pi and existing legacy-client compatibility. "
+        "New Reggie development should use `GET /GCP-FS/v2/metadata/sensors`. "
+        "This endpoint is read-only.\n\n"
+        "**Query parameters:** `owner` (required), `mac_address` (required), "
+        "`exp_name` (optional exact-match filter).\n\n"
+        "**Example request:** "
+        "`/GCP-FS/metadata/sensors?owner=owner-1&mac_address=mac-1`"
+    ),
+    responses={
+        200: {
+            "description": "Successful legacy-format response",
+            "content": {
+                "application/json": {
+                    "example": LEGACY_SENSOR_RESPONSE_EXAMPLE,
+                }
+            },
+        }
+    },
+)
 async def get_all_sensors_metadata_endpoint(
     owner: str,
     mac_address: str,
@@ -699,7 +1052,162 @@ async def get_all_sensors_metadata_endpoint(
         raise HTTPException(status_code=500, detail=error_msg)
 
 
-@router.get("/GCP-FS/last-package", tags=["metadata"])
+@router.get(
+    "/GCP-FS/v2/metadata/sensors",
+    tags=["metadata-v2"],
+    summary="Get Sensor Metadata — Firestore Format",
+    description=(
+        "Returns sensor documents using their stored Firestore field names and nesting. "
+        "Preserves stored lowercase fields, nested objects, null values, numeric zero, "
+        "false, and empty values. Does not clean, rename, or remove legacy fields already "
+        "stored in Firestore. Intended for Reggie and new clients. "
+        "This endpoint is read-only.\n\n"
+        "**Query parameters:** `owner` (required), `mac_address` (required), "
+        "`exp_name` (optional exact-match filter).\n\n"
+        "**Example request:** "
+        "`/GCP-FS/v2/metadata/sensors?owner=owner-1&mac_address=mac-1`"
+    ),
+    responses={
+        200: {
+            "description": "Successful Firestore-format response",
+            "content": {
+                "application/json": {
+                    "example": FIRESTORE_SENSOR_RESPONSE_EXAMPLE,
+                }
+            },
+        }
+    },
+)
+async def get_all_sensors_metadata_v2_endpoint(
+    owner: str,
+    mac_address: str,
+    exp_name: Optional[str] = None
+):
+    """
+    Get sensors while preserving their canonical Firestore structure.
+
+    Query parameters, filtering, status handling, and the outer response
+    wrapper match the legacy sensors metadata endpoint.
+    """
+    logger.info(f"[ENDPOINT] GET /GCP-FS/v2/metadata/sensors | Owner: {owner} | MAC: {mac_address} | Exp_Name: {exp_name or 'None'}")
+    operation_start = time.time()
+    logger.info(
+        f"[GET_ALL_SENSORS_METADATA_V2_ENDPOINT] Starting query | "
+        f"Owner: {owner} | "
+        f"MAC: {mac_address} | "
+        f"Exp_Name: {exp_name or 'None'}"
+    )
+
+    try:
+        result = await get_all_sensors_metadata_canonical(owner, mac_address, exp_name)
+
+        total_duration = time.time() - operation_start
+        logger.info(
+            f"[GET_ALL_SENSORS_METADATA_V2_ENDPOINT] Query completed | "
+            f"Count: {result['count']} | "
+            f"Total duration: {total_duration:.3f}s"
+        )
+
+        return result
+
+    except Exception as e:
+        error_type = type(e).__name__
+        error_repr = repr(e)
+        error_str = str(e) if str(e) else "No error message available"
+
+        error_msg = (
+            f"Error querying sensors metadata: {error_str} "
+            f"(Type: {error_type})"
+        )
+        total_duration = time.time() - operation_start
+        logger.error(
+            f"[GET_ALL_SENSORS_METADATA_V2_ENDPOINT] Unexpected error | "
+            f"Type: {error_type} | "
+            f"Error: {error_repr} | "
+            f"Duration: {total_duration:.3f}s",
+            exc_info=True
+        )
+        raise HTTPException(status_code=500, detail=error_msg)
+
+
+router.add_api_route(
+    "/GCP-FS/metadata/active",
+    query_active_metadata,
+    methods=["GET"],
+    tags=["metadata"],
+    summary="Get Sensor Metadata by LLA — Legacy Format",
+    description=(
+        "Returns one matching sensor using the legacy PascalCase and flattened contract. "
+        "Retained for backward compatibility. This endpoint is read-only.\n\n"
+        "**Query parameters:** `mac_address` (required), `lla` (required), and either "
+        "`owner` or `hostname`. When both are supplied, `owner` takes precedence.\n\n"
+        "**Example request:** "
+        "`/GCP-FS/metadata/active?owner=owner-1&mac_address=mac-1&lla=sensor-1`"
+    ),
+    responses={
+        200: {
+            "description": "Successful legacy-format response",
+            "content": {
+                "application/json": {
+                    "example": LEGACY_SENSOR_RESPONSE_EXAMPLE,
+                }
+            },
+        }
+    },
+)
+
+router.add_api_route(
+    "/GCP-FS/v2/metadata/active",
+    query_active_metadata_v2,
+    methods=["GET"],
+    tags=["metadata-v2"],
+    summary="Get Sensor Metadata by LLA — Firestore Format",
+    description=(
+        "Returns one matching sensor using its stored Firestore structure. "
+        "Preserves nested objects and null values. Does not clean polluted stored fields. "
+        "Intended for Reggie and new clients. This endpoint is read-only.\n\n"
+        "**Query parameters:** `owner` (required), `mac_address` (required), "
+        "`lla` (required). Unlike the legacy endpoint, the `hostname` alias is not "
+        "accepted here.\n\n"
+        "**Example request:** "
+        "`/GCP-FS/v2/metadata/active?owner=owner-1&mac_address=mac-1&lla=sensor-1`"
+    ),
+    responses={
+        200: {
+            "description": "Successful Firestore-format response",
+            "content": {
+                "application/json": {
+                    "example": FIRESTORE_SENSOR_RESPONSE_EXAMPLE,
+                }
+            },
+        }
+    },
+)
+
+
+@router.get(
+    "/GCP-FS/last-package",
+    tags=["metadata"],
+    summary="Get Sensor Metadata with Last Package — Legacy Format",
+    description=(
+        "Returns sensor metadata in the legacy contract, including each sensor's "
+        "Last_Package payload. Retained for existing clients. This endpoint is read-only.\n\n"
+        "**Query parameters:** `owner` (required), `mac_address` (required), "
+        "`exp_name` (optional exact-match filter).\n\n"
+        "**Example request:** "
+        "`/GCP-FS/last-package?owner=owner-1&mac_address=mac-1`"
+    ),
+    responses={
+        200: {
+            "description": "Successful legacy-format response",
+            "content": {
+                "application/json": {
+                    "example": LAST_PACKAGE_RESPONSE_EXAMPLE,
+                }
+            },
+        }
+    },
+)
 async def get_last_package_endpoint(
     owner: str,
     mac_address: str,
@@ -761,7 +1269,110 @@ async def get_last_package_endpoint(
         raise HTTPException(status_code=500, detail=error_msg)
 
 
-@router.get("/GCP-FS/metadata/experiments", tags=["metadata"])
+@router.get(
+    "/GCP-FS/v2/last-package",
+    tags=["metadata-v2"],
+    summary="Get Sensor Metadata with Last Package — Firestore Format",
+    description=(
+        "Returns sensor documents using their stored Firestore field names and nesting, "
+        "including each sensor's last_package payload. Preserves stored lowercase fields, "
+        "nested objects, null values, numeric zero, false, and empty values. Intended for "
+        "Reggie and new clients. This endpoint is read-only.\n\n"
+        "**Query parameters:** `owner` (required), `mac_address` (required), "
+        "`exp_name` (optional exact-match filter).\n\n"
+        "**Example request:** "
+        "`/GCP-FS/v2/last-package?owner=owner-1&mac_address=mac-1`"
+    ),
+    responses={
+        200: {
+            "description": "Successful Firestore-format response",
+            "content": {
+                "application/json": {
+                    "example": LAST_PACKAGE_V2_RESPONSE_EXAMPLE,
+                }
+            },
+        }
+    },
+)
+async def get_last_package_v2_endpoint(
+    owner: str,
+    mac_address: str,
+    exp_name: Optional[str] = None
+):
+    """
+    Get sensors while preserving their canonical Firestore structure, including
+    each sensor's last_package payload.
+
+    Query parameters, filtering, and the outer response wrapper mirror the
+    legacy last-package endpoint; only per-document serialization differs.
+
+    Example:
+        GET /GCP-FS/v2/last-package?owner=f4d_test&mac_address=aaaaaaaaaaaa
+        GET /GCP-FS/v2/last-package?owner=f4d_test&mac_address=aaaaaaaaaaaa&exp_name=Image_V2
+    """
+    logger.info(f"[ENDPOINT] GET /GCP-FS/v2/last-package | Owner: {owner} | MAC: {mac_address} | Exp_Name: {exp_name or 'None'}")
+    operation_start = time.time()
+    logger.info(
+        f"[GET_LAST_PACKAGE_V2_ENDPOINT] Starting query | "
+        f"Owner: {owner} | "
+        f"MAC: {mac_address} | "
+        f"Exp_Name: {exp_name or 'None'}"
+    )
+
+    try:
+        result = await get_last_package_metadata_canonical(owner, mac_address, exp_name)
+
+        total_duration = time.time() - operation_start
+        logger.info(
+            f"[GET_LAST_PACKAGE_V2_ENDPOINT] Query completed | "
+            f"Count: {result['count']} | "
+            f"Total duration: {total_duration:.3f}s"
+        )
+
+        return result
+
+    except Exception as e:
+        error_type = type(e).__name__
+        error_repr = repr(e)
+        error_str = str(e) if str(e) else "No error message available"
+
+        error_msg = (
+            f"Error querying last-package metadata: {error_str} "
+            f"(Type: {error_type})"
+        )
+        total_duration = time.time() - operation_start
+        logger.error(
+            f"[GET_LAST_PACKAGE_V2_ENDPOINT] Unexpected error | "
+            f"Type: {error_type} | "
+            f"Error: {error_repr} | "
+            f"Duration: {total_duration:.3f}s",
+            exc_info=True
+        )
+        raise HTTPException(status_code=500, detail=error_msg)
+
+
+@router.get(
+    "/GCP-FS/metadata/experiments",
+    tags=["metadata"],
+    summary="Get Experiment Metadata Summaries",
+    description=(
+        "Returns experiment names and aggregate sensor statistics from Firestore for the "
+        "requested owner and MAC address. This endpoint is read-only.\n\n"
+        "**Query parameters:** `owner` (required), `mac_address` (required).\n\n"
+        "**Example request:** "
+        "`/GCP-FS/metadata/experiments?owner=owner-1&mac_address=mac-1`"
+    ),
+    responses={
+        200: {
+            "description": "Successful experiment-summary response",
+            "content": {
+                "application/json": {
+                    "example": EXPERIMENT_SUMMARIES_RESPONSE_EXAMPLE,
+                }
+            },
+        }
+    },
+)
 async def get_experiment_names_endpoint(
     owner: str,
     mac_address: str
@@ -830,6 +1441,85 @@ async def get_experiment_names_endpoint(
         total_duration = time.time() - operation_start
         logger.error(
             f"[GET_EXPERIMENT_NAMES_ENDPOINT] Unexpected error | "
+            f"Type: {error_type} | "
+            f"Error: {error_repr} | "
+            f"Duration: {total_duration:.3f}s",
+            exc_info=True
+        )
+        raise HTTPException(status_code=500, detail=error_msg)
+
+
+@router.get(
+    "/GCP-FS/v2/metadata/experiments",
+    tags=["metadata-v2"],
+    summary="Get Experiment Metadata Summaries — Firestore Format",
+    description=(
+        "Returns experiment names and aggregate sensor statistics from Firestore for the "
+        "requested owner and MAC address. Uses the same lowercase aggregate contract as "
+        "the legacy endpoint; this is an aggregate/derived response, not a raw sensor "
+        "document, so no field transformation is needed for V2. Intended for Reggie and "
+        "new clients. This endpoint is read-only.\n\n"
+        "**Query parameters:** `owner` (required), `mac_address` (required).\n\n"
+        "**Example request:** "
+        "`/GCP-FS/v2/metadata/experiments?owner=owner-1&mac_address=mac-1`"
+    ),
+    responses={
+        200: {
+            "description": "Successful experiment-summary response",
+            "content": {
+                "application/json": {
+                    "example": EXPERIMENT_SUMMARIES_RESPONSE_EXAMPLE,
+                }
+            },
+        }
+    },
+)
+async def get_experiment_names_v2_endpoint(
+    owner: str,
+    mac_address: str
+):
+    """
+    Get all experiment names with statistics from Firestore filtered by owner and mac_address.
+
+    Identical aggregation and response contract as the legacy experiments endpoint;
+    kept as a separate route entry point (calling get_experiment_names_canonical())
+    so future legacy-only changes cannot affect V2 without an explicit review.
+
+    Example:
+        GET /GCP-FS/v2/metadata/experiments?owner=f4d_test&mac_address=aaaaaaaaaaaa
+    """
+    logger.info(f"[ENDPOINT] GET /GCP-FS/v2/metadata/experiments | Owner: {owner} | MAC: {mac_address}")
+    operation_start = time.time()
+    logger.info(
+        f"[GET_EXPERIMENT_NAMES_V2_ENDPOINT] Starting query | "
+        f"Owner: {owner} | "
+        f"MAC: {mac_address}"
+    )
+
+    try:
+        result = await get_experiment_names_canonical(owner, mac_address)
+
+        total_duration = time.time() - operation_start
+        logger.info(
+            f"[GET_EXPERIMENT_NAMES_V2_ENDPOINT] Query completed | "
+            f"Count: {result['count']} | "
+            f"Total duration: {total_duration:.3f}s"
+        )
+
+        return result
+
+    except Exception as e:
+        error_type = type(e).__name__
+        error_repr = repr(e)
+        error_str = str(e) if str(e) else "No error message available"
+
+        error_msg = (
+            f"Error querying experiment names: {error_str} "
+            f"(Type: {error_type})"
+        )
+        total_duration = time.time() - operation_start
+        logger.error(
+            f"[GET_EXPERIMENT_NAMES_V2_ENDPOINT] Unexpected error | "
             f"Type: {error_type} | "
             f"Error: {error_repr} | "
             f"Duration: {total_duration:.3f}s",
